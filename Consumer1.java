@@ -5,18 +5,40 @@ import java.io.PrintWriter;
 import java.net.Socket;
 
 public class Consumer1 {
+    static final String CONSUMER_ID = "consumer1";
+    static final String GROUP_ID = "groupA";
+
     public static void main(String[] args){
         try{
             Socket socket = new Socket("localhost",9092);
             System.out.println("connected to broker");
             PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
 
-            //String subscribeMessage = "{\"type\":\"consume\",\"topic\":\"user-events\"}";
-
-            String subscribeMessage = "{\"type\":\"consume\"," + "\"consumerId\":\"consumer1\"," + "\"groupId\":\"groupA\"," 
+            String subscribeMessage = "{\"type\":\"consume\"," + "\"consumerId\":\"" + CONSUMER_ID + "\","
+            + "\"groupId\":\"" + GROUP_ID + "\"," 
             + "\"topic\":\"user-events\"," + "\"offset\":\"0\"}";
 
             out.println(subscribeMessage);
+
+            // Heartbeat thread: tells the broker this consumer is still alive.
+            // The broker removes consumers with no heartbeat for 10 seconds.
+            Thread heartbeat = new Thread(() -> {
+                try{
+                    while(true){
+                        Thread.sleep(3000);
+                        out.println("{\"type\":\"heartbeat\"," + "\"consumerId\":\"" + CONSUMER_ID + "\","
+                        + "\"groupId\":\"" + GROUP_ID + "\"}");
+                        if(out.checkError()){
+                            break; // connection closed, stop sending
+                        }
+                    }
+                }
+                catch(InterruptedException e){
+                    // thread interrupted, stop sending
+                }
+            });
+            heartbeat.setDaemon(true);
+            heartbeat.start();
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
 
@@ -34,7 +56,8 @@ public class Consumer1 {
                 String offsetStr = extractValue(data,"offset");
                 String partitionStr = extractValue(data, "partition");
                 if(!offsetStr.equals("")){
-                    String commitMessage = "{\"type\":\"commit\"," + "\"consumerId\":\"consumer1\"," + "\"groupId\":\"groupA\","
+                    String commitMessage = "{\"type\":\"commit\"," + "\"consumerId\":\"" + CONSUMER_ID + "\","
+                    + "\"groupId\":\"" + GROUP_ID + "\","
                     + "\"topic\":\"" + topic + "\"," + "\"partition\":\"" + partitionStr +"\"," + "\"offset\":\"" + offsetStr + "\"}";
 
                     out.println(commitMessage);
