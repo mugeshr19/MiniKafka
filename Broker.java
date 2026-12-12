@@ -16,19 +16,21 @@ import java.io.FileReader;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class Broker{
     static long SESSION_TIMEOUT_MS = 10000;
     static long HEARTBEAT_CHECK_INTERVAL_MS = 3000;   
     static HashMap<String,ArrayList<ArrayList<String>>> topics = new HashMap<>();
-    static HashMap<String,Integer> logStartOffsets = new HashMap<>();
-    static HashMap<String,Integer> partitionCounters = new HashMap<>();
-    static HashMap<String,Integer> topicPartitions = new HashMap<>();
-    static HashMap<String,ArrayList<String>> topicISR = new HashMap<>();
-    static HashMap<String,String> partitionLeaders = new HashMap<>();
+    static ConcurrentHashMap<String,Integer> partitionCounters = new ConcurrentHashMap<>();
+    static ConcurrentHashMap<String,BrokerNode> brokers = new ConcurrentHashMap<>();
+    static ConcurrentHashMap<String,Integer> logStartOffsets = new ConcurrentHashMap<>();
+    static ConcurrentHashMap<String,Integer> topicPartitions = new ConcurrentHashMap<>();
+    static ConcurrentHashMap<String,ArrayList<String>> topicISR = new ConcurrentHashMap<>();
+    static ConcurrentHashMap<String,String> partitionLeaders = new ConcurrentHashMap<>();
     static HashMap<String,Integer> consumerOffsets = new HashMap<>();
     static int MAX_MESSAGES_PER_PARTITION = 1000000;
-    static HashMap<String,BrokerNode> brokers = new HashMap<>();
     static String activeLeader = "broker1";
     static int minInSyncReplicas = 1;
 
@@ -36,7 +38,7 @@ public class Broker{
     // message lists, log-file appends, consumer lists and offsets).
     static final Object WRITE_LOCK = new Object();
 
-    static ArrayList<ConsumerHandler> consumers = new ArrayList<>();
+    static CopyOnWriteArrayList<ConsumerHandler> consumers = new CopyOnWriteArrayList<>();
     static HashMap<String,ArrayList<ConsumerHandler>> consumerGroups = new HashMap<>();
     public static void main(String[] args){
         try{
@@ -125,15 +127,12 @@ public class Broker{
         }
     }
 
-    // Public entry point used by handleClient. Holds the lock so only one
-    // thread at a time can modify broker state or write to a log file.
     public static void produceMessage(String topic,String message,String key,PrintWriter writer){
         synchronized (WRITE_LOCK) {
             produceMessageUnsafe(topic, message, key, writer);
         }
     }
 
-    // Original produce logic. Must only be called while holding WRITE_LOCK.
     public static void produceMessageUnsafe(String topic,String message,String key,PrintWriter writer){
         try{
             if(!partitionCounters.containsKey(topic)){
@@ -204,7 +203,6 @@ public class Broker{
             fileWriter.write(compressedMessage + "\n");
 
             fileWriter.close();
-            // int replicaCount = brokers.size()-1;
             if(replicatedCount>=minInSyncReplicas){
                 writer.println("{\"status\":\"ACK\"}");
             }
@@ -847,7 +845,7 @@ public class Broker{
         String brokerId;
         String role;
 
-        HashMap<String,ArrayList<ArrayList<String>>> messages = new HashMap<>();
+        ConcurrentHashMap<String,ArrayList<ArrayList<String>>> messages = new ConcurrentHashMap<>();
 
         BrokerNode(String brokerId,String role){
             this.brokerId = brokerId;
