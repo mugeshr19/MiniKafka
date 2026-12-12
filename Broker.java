@@ -162,7 +162,7 @@ public class Broker{
                     continue;
                 }
                 if(!isr.contains(brokerName)){
-                    System.out.println("Skipping " + brokerName + "- not in ISR for " + topic);
+                    // System.out.println("Skipping " + brokerName + "- not in ISR for " + topic);
                     continue;
                 }
                 if(!broker.messages.containsKey(topic)){
@@ -175,13 +175,13 @@ public class Broker{
                 }
                 broker.messages.get(topic).get(partition).add(message);
                 replicatedCount++;
-                System.out.println("Replicated to" + broker.brokerId);
+                // System.out.println("Replicated to" + broker.brokerId);
             }
 
-            System.out.println("Leader Data : " + brokers.get("broker1").messages);
+            // System.out.println("Leader Data : " + brokers.get("broker1").messages);
 
-            System.out.println("Current Leader : " + leaderId);
-            System.out.println("Leader Data " + leaderBroker.messages);
+            // System.out.println("Current Leader : " + leaderId);
+            // System.out.println("Leader Data " + leaderBroker.messages);
             String logFilePath = "logs/" + topic + "-" + partition + ".log";
 
             FileWriter fileWriter = new FileWriter(logFilePath,true);
@@ -198,13 +198,13 @@ public class Broker{
                 writer.println("{\"status\":\"REPLICATION_FAILED\"}");
             }
 
-            System.out.println("stored in topic" + topic);
-            System.out.println("\nCurrent topic : ");
-            System.out.println(leaderBroker.messages);
+            // System.out.println("stored in topic" + topic);
+            // System.out.println("\nCurrent topic : ");
+            // System.out.println(leaderBroker.messages);
 
             for(ConsumerHandler consumer : consumers){
                 if(consumer.topic.equals(topic)&&consumer.partitions.contains(partition)){
-                    System.out.println("Sending message to consumer");
+                    // System.out.println("Sending message to consumer");
                     int offset = leaderBroker.messages.get(topic).get(partition).size() - 1 + logStartOffsets.getOrDefault(pKey, 0);
                     consumer.writer.println("{\"offset\":\"" + offset + "\"," + "\"partition\":\"" + partition + "\","
                     + "\"topic\":\"" + topic + "\","
@@ -225,7 +225,7 @@ public class Broker{
                 String data;
                 while ((data = reader.readLine()) != null) {
 
-                    System.out.println("Received Message: " + data);
+                    // System.out.println("Received Message: " + data);
 
                     if (data.contains("\"type\":\"create-topic\"")) {
                         String topic = extractValue(data, "topic");
@@ -256,7 +256,7 @@ public class Broker{
 
                         BrokerNode leaderBroker = brokers.get(activeLeader);
 
-                        System.out.println("Current Leader : " + leaderBroker.brokerId);
+                        // System.out.println("Current Leader : " + leaderBroker.brokerId);
 
                         String message = extractValue(data,"message");
                         String key = extractValue(data,"key");
@@ -268,7 +268,7 @@ public class Broker{
                         String topic = extractValue(data, "topic");
                         BrokerNode leaderBroker = brokers.get(activeLeader);
 
-                        System.out.println("Current Leader : " + leaderBroker.brokerId);
+                        // System.out.println("Current Leader : " + leaderBroker.brokerId);
 
                         String messagesStr = extractValue(data,"messages");
                         String[] messages = messagesStr.split(",");
