@@ -27,7 +27,7 @@ public class Broker{
     static HashMap<String,ArrayList<String>> topicISR = new HashMap<>();
     static HashMap<String,String> partitionLeaders = new HashMap<>();
     static HashMap<String,Integer> consumerOffsets = new HashMap<>();
-    static int MAX_MESSAGES_PER_PARTITION = 10;
+    static int MAX_MESSAGES_PER_PARTITION = 1000000;
     static HashMap<String,BrokerNode> brokers = new HashMap<>();
     static String activeLeader = "broker1";
     static int minInSyncReplicas = 1;
@@ -144,7 +144,7 @@ public class Broker{
             BrokerNode leaderBroker = brokers.get(leaderId);
             if(!leaderBroker.messages.containsKey(topic)){
                 ArrayList<ArrayList<String>> partitions = new ArrayList<>();
-                int partitionCount = topicPartitions.getOrDefault(topic, 2);
+                
                 for(int i = 0;i<partitionCount;i++){
                     partitions.add(new ArrayList<>());
                 }
@@ -552,12 +552,16 @@ public class Broker{
             ArrayList<String> messages = leaderBroker.messages.get(topic).get(partition);
             String key = topic + ":" + partition;
             int currentStart = logStartOffsets.getOrDefault(key,0);
+            boolean trimmed = false;
             while(messages.size()>MAX_MESSAGES_PER_PARTITION){
                 messages.remove(0);
                 currentStart++;
+                trimmed = true;
             }
             logStartOffsets.put(key,currentStart);
-            rewritePartitionLog(topic,partition);
+            if(trimmed){
+                rewritePartitionLog(topic,partition);
+            }
         }
         catch(Exception e){
             e.printStackTrace();
@@ -570,7 +574,7 @@ public class Broker{
             String logFilePath = "logs/" + topic + "-" + partition + ".log";
             FileWriter fileWriter = new FileWriter(logFilePath);
             for(String message:leaderBroker.messages.get(topic).get(partition)){
-                fileWriter.write(message + "\n");
+                fileWriter.write(compress(message) + "\n");
             }
             fileWriter.close();
         }
@@ -622,7 +626,7 @@ public class Broker{
                 return;
             }
             for(File file : files){
-                if(file.getName().equals("offsets.log")){
+                if(!file.getName().matches(".+-\\d+\\.log")){
                     continue;
                 }
                 String fileName = file.getName();
