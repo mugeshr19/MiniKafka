@@ -34,9 +34,14 @@ public class Broker{
     static String activeLeader = "broker1";
     static int minInSyncReplicas = 1;
 
-    // Single lock guarding all shared broker state (partition counters, in-memory
-    // message lists, log-file appends, consumer lists and offsets).
+    // Locks:
+    // WRITE_LOCK     - control plane: topic creation, consumer groups, offsets, heartbeats.
+    // COUNTER_LOCK   - guards the round-robin partition counter (held only briefly).
+    // PARTITION_LOCKS - one lock per topic-partition, so different partitions write in parallel.
+    // The produce path never holds more than one of these at a time, so deadlock is not possible.
     static final Object WRITE_LOCK = new Object();
+    static final Object COUNTER_LOCK = new Object();
+    static final ConcurrentHashMap<String,Object> PARTITION_LOCKS = new ConcurrentHashMap<>();
 
     static CopyOnWriteArrayList<ConsumerHandler> consumers = new CopyOnWriteArrayList<>();
     static HashMap<String,ArrayList<ConsumerHandler>> consumerGroups = new HashMap<>();
@@ -127,100 +132,110 @@ public class Broker{
         }
     }
 
-    public static void produceMessage(String topic,String message,String key,PrintWriter writer){
-        synchronized (WRITE_LOCK) {
-            produceMessageUnsafe(topic, message, key, writer);
-        }
+    // Returns the lock object for one topic-partition, creating it on first use.
+    static Object lockFor(String topic, int partition){
+        return PARTITION_LOCKS.computeIfAbsent(topic + ":" + partition, k -> new Object());
     }
 
-    public static void produceMessageUnsafe(String topic,String message,String key,PrintWriter writer){
+    public static void produceMessage(String topic,String message,String key,PrintWriter writer){
         try{
-            if(!partitionCounters.containsKey(topic)){
-                partitionCounters.put(topic,0);
-            }
-            int partitionCount = topicPartitions.getOrDefault(topic, 2);
+            int partitionCount;
             int partition;
-            if(key != null&&!key.isEmpty()){
-                partition = Math.abs(key.hashCode())%partitionCount;
-            }
-            else{
-                partition = partitionCounters.get(topic) % partitionCount;
-                partitionCounters.put(topic,partitionCounters.get(topic)+1);
-            }
-            String pKey = topic + ":" + partition;
-            String leaderId = partitionLeaders.get(pKey);
-            if(leaderId == null){
-                System.out.println("No leader assigned for " + pKey + " - dropping message");
-                writer.println("{\"status\":\"NO_LEADER\"}");
-                return;
-            }
-            BrokerNode leaderBroker = brokers.get(leaderId);
-            if(!leaderBroker.messages.containsKey(topic)){
-                ArrayList<ArrayList<String>> partitions = new ArrayList<>();
-                
-                for(int i = 0;i<partitionCount;i++){
-                    partitions.add(new ArrayList<>());
-                }
-                leaderBroker.messages.put(topic,partitions);
-            }
-            leaderBroker.messages.get(topic).get(partition).add(message);
-            applyRetention(topic, partition);
-            ArrayList<String> isr = topicISR.getOrDefault(topic + ":" + partition, new ArrayList<>());    
-            int  replicatedCount = 1;
 
-            for(String brokerName : brokers.keySet()){
-                BrokerNode broker = brokers.get(brokerName);
+            // Step 1: choose the partition. Only the round-robin counter is shared,
+            // so only this short section needs the counter lock.
+            synchronized (COUNTER_LOCK){
+                if(!partitionCounters.containsKey(topic)){
+                    partitionCounters.put(topic,0);
+                }
+                partitionCount = topicPartitions.getOrDefault(topic, 2);
+                if(key != null&&!key.isEmpty()){
+                    partition = Math.abs(key.hashCode())%partitionCount;
+                }
+                else{
+                    partition = partitionCounters.get(topic) % partitionCount;
+                    partitionCounters.put(topic,partitionCounters.get(topic)+1);
+                }
+            }
 
-                if(broker.role.equals(leaderId)||broker.role.equals("dead")){
-                    continue;
+            // Step 2: write to that partition under its own lock. Writes to
+            // other partitions can run at the same time.
+            synchronized (lockFor(topic, partition)){
+                String pKey = topic + ":" + partition;
+                String leaderId = partitionLeaders.get(pKey);
+                if(leaderId == null){
+                    System.out.println("No leader assigned for " + pKey + " - dropping message");
+                    writer.println("{\"status\":\"NO_LEADER\"}");
+                    return;
                 }
-                if(!isr.contains(brokerName)){
-                    // System.out.println("Skipping " + brokerName + "- not in ISR for " + topic);
-                    continue;
-                }
-                if(!broker.messages.containsKey(topic)){
-                    int partitionsCount = topicPartitions.get(topic);
-                    ArrayList<ArrayList<String>> partitions = new ArrayList<>(); 
-                    for(int i = 0;i<partitionsCount;i++){
+                BrokerNode leaderBroker = brokers.get(leaderId);
+                if(!leaderBroker.messages.containsKey(topic)){
+                    ArrayList<ArrayList<String>> partitions = new ArrayList<>();
+                    
+                    for(int i = 0;i<partitionCount;i++){
                         partitions.add(new ArrayList<>());
                     }
-                    broker.messages.put(topic,partitions);
+                    leaderBroker.messages.putIfAbsent(topic,partitions);
                 }
-                broker.messages.get(topic).get(partition).add(message);
-                replicatedCount++;
-                // System.out.println("Replicated to" + broker.brokerId);
-            }
+                leaderBroker.messages.get(topic).get(partition).add(message);
+                applyRetention(topic, partition);
+                ArrayList<String> isr = topicISR.getOrDefault(topic + ":" + partition, new ArrayList<>());    
+                int  replicatedCount = 1;
 
-            // System.out.println("Leader Data : " + brokers.get("broker1").messages);
+                for(String brokerName : brokers.keySet()){
+                    BrokerNode broker = brokers.get(brokerName);
 
-            // System.out.println("Current Leader : " + leaderId);
-            // System.out.println("Leader Data " + leaderBroker.messages);
-            String logFilePath = "logs/" + topic + "-" + partition + ".log";
+                    if(broker.role.equals(leaderId)||broker.role.equals("dead")){
+                        continue;
+                    }
+                    if(!isr.contains(brokerName)){
+                        // System.out.println("Skipping " + brokerName + "- not in ISR for " + topic);
+                        continue;
+                    }
+                    if(!broker.messages.containsKey(topic)){
+                        int partitionsCount = topicPartitions.get(topic);
+                        ArrayList<ArrayList<String>> partitions = new ArrayList<>(); 
+                        for(int i = 0;i<partitionsCount;i++){
+                            partitions.add(new ArrayList<>());
+                        }
+                        broker.messages.putIfAbsent(topic,partitions);
+                    }
+                    broker.messages.get(topic).get(partition).add(message);
+                    replicatedCount++;
+                    // System.out.println("Replicated to" + broker.brokerId);
+                }
 
-            FileWriter fileWriter = new FileWriter(logFilePath,true);
-            String compressedMessage = compress(message);
+                // System.out.println("Leader Data : " + brokers.get("broker1").messages);
 
-            fileWriter.write(compressedMessage + "\n");
+                // System.out.println("Current Leader : " + leaderId);
+                // System.out.println("Leader Data " + leaderBroker.messages);
+                String logFilePath = "logs/" + topic + "-" + partition + ".log";
 
-            fileWriter.close();
-            if(replicatedCount>=minInSyncReplicas){
-                writer.println("{\"status\":\"ACK\"}");
-            }
-            else{
-                writer.println("{\"status\":\"REPLICATION_FAILED\"}");
-            }
+                FileWriter fileWriter = new FileWriter(logFilePath,true);
+                String compressedMessage = compress(message);
 
-            // System.out.println("stored in topic" + topic);
-            // System.out.println("\nCurrent topic : ");
-            // System.out.println(leaderBroker.messages);
+                fileWriter.write(compressedMessage + "\n");
 
-            for(ConsumerHandler consumer : consumers){
-                if(consumer.topic.equals(topic)&&consumer.partitions.contains(partition)){
-                    // System.out.println("Sending message to consumer");
-                    int offset = leaderBroker.messages.get(topic).get(partition).size() - 1 + logStartOffsets.getOrDefault(pKey, 0);
-                    consumer.writer.println("{\"offset\":\"" + offset + "\"," + "\"partition\":\"" + partition + "\","
-                    + "\"topic\":\"" + topic + "\","
-                    + "\"message\":\"" + message + "\"}");
+                fileWriter.close();
+                if(replicatedCount>=minInSyncReplicas){
+                    writer.println("{\"status\":\"ACK\"}");
+                }
+                else{
+                    writer.println("{\"status\":\"REPLICATION_FAILED\"}");
+                }
+
+                // System.out.println("stored in topic" + topic);
+                // System.out.println("\nCurrent topic : ");
+                // System.out.println(leaderBroker.messages);
+
+                for(ConsumerHandler consumer : consumers){
+                    if(consumer.topic.equals(topic)&&consumer.partitions.contains(partition)){
+                        // System.out.println("Sending message to consumer");
+                        int offset = leaderBroker.messages.get(topic).get(partition).size() - 1 + logStartOffsets.getOrDefault(pKey, 0);
+                        consumer.writer.println("{\"offset\":\"" + offset + "\"," + "\"partition\":\"" + partition + "\","
+                        + "\"topic\":\"" + topic + "\","
+                        + "\"message\":\"" + message + "\"}");
+                    }
                 }
             }
         }
