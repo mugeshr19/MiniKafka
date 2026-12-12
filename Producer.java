@@ -31,7 +31,7 @@ public class Producer {
 
             writer.println(message);
             String response = reader.readLine();
-            System.out.println("Broker Response : "+response);
+            // System.out.println("Broker Response : "+response);
             socket.close();
             
         }catch (Exception e){
