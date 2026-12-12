@@ -32,6 +32,10 @@ public class Broker{
     static String activeLeader = "broker1";
     static int minInSyncReplicas = 1;
 
+    // Single lock guarding all shared broker state (partition counters, in-memory
+    // message lists, log-file appends, consumer lists and offsets).
+    static final Object WRITE_LOCK = new Object();
+
     static ArrayList<ConsumerHandler> consumers = new ArrayList<>();
     static HashMap<String,ArrayList<ConsumerHandler>> consumerGroups = new HashMap<>();
     public static void main(String[] args){
@@ -120,7 +124,17 @@ public class Broker{
             e.printStackTrace();
         }
     }
+
+    // Public entry point used by handleClient. Holds the lock so only one
+    // thread at a time can modify broker state or write to a log file.
     public static void produceMessage(String topic,String message,String key,PrintWriter writer){
+        synchronized (WRITE_LOCK) {
+            produceMessageUnsafe(topic, message, key, writer);
+        }
+    }
+
+    // Original produce logic. Must only be called while holding WRITE_LOCK.
+    public static void produceMessageUnsafe(String topic,String message,String key,PrintWriter writer){
         try{
             if(!partitionCounters.containsKey(topic)){
                 partitionCounters.put(topic,0);
@@ -216,6 +230,7 @@ public class Broker{
             e.printStackTrace();
         }
     }
+
     public static void handleClient(Socket socket){
             try{
                 BufferedReader reader = new BufferedReader(
@@ -228,28 +243,30 @@ public class Broker{
                     // System.out.println("Received Message: " + data);
 
                     if (data.contains("\"type\":\"create-topic\"")) {
-                        String topic = extractValue(data, "topic");
-                        int partitions = Integer.parseInt(extractValue(data, "partitions"));
-                        topicPartitions.put(topic, partitions);
-                        assignPartitionLeaders(topic,partitions);
-                        saveTopics();
-                        BrokerNode leaderBroker = brokers.get(activeLeader);
-                        ArrayList<ArrayList<String>> topicData = new ArrayList<>();
-                        for(int i = 0;i<partitions;i++){
-                            topicData.add(new ArrayList<>());
-                        }
-                        leaderBroker.messages.put(topic,topicData);
+                        synchronized (WRITE_LOCK) {
+                            String topic = extractValue(data, "topic");
+                            int partitions = Integer.parseInt(extractValue(data, "partitions"));
+                            topicPartitions.put(topic, partitions);
+                            assignPartitionLeaders(topic,partitions);
+                            saveTopics();
+                            BrokerNode leaderBroker = brokers.get(activeLeader);
+                            ArrayList<ArrayList<String>> topicData = new ArrayList<>();
+                            for(int i = 0;i<partitions;i++){
+                                topicData.add(new ArrayList<>());
+                            }
+                            leaderBroker.messages.put(topic,topicData);
 
-                        File logDir = new File("logs");
-                        if(!logDir.exists()){
-                            logDir.mkdirs();
-                        }
-                        for(int i = 0;i<partitions;i++){
-                            File partitionFile = new File("logs/" + topic + "-" + i + ".log");
-                            partitionFile.createNewFile();
-                        }
+                            File logDir = new File("logs");
+                            if(!logDir.exists()){
+                                logDir.mkdirs();
+                            }
+                            for(int i = 0;i<partitions;i++){
+                                File partitionFile = new File("logs/" + topic + "-" + i + ".log");
+                                partitionFile.createNewFile();
+                            }
 
-                        System.out.println("Created Topic : "+ topic + " with " + partitions + " partitions");
+                            System.out.println("Created Topic : "+ topic + " with " + partitions + " partitions");
+                        }
                     }else if(data.contains("\"type\":\"produce\"")){
 
                         String topic = extractValue(data,"topic");
@@ -278,30 +295,32 @@ public class Broker{
 
                     }
                     else if(data.contains("\"type\":\"consume\"")){
-                        String consumerId = extractValue(data, "consumerId");
-                        String groupId = extractValue(data,"groupId");
-                        String topic = extractValue(data, "topic");
-                        int offset = Integer.parseInt(extractValue(data, "offset"));
-                        if(!consumerGroups.containsKey(groupId))
-                        {
-                            consumerGroups.put(
-                                    groupId,
-                                    new ArrayList<>()
-                            );
+                        synchronized (WRITE_LOCK) {
+                            String consumerId = extractValue(data, "consumerId");
+                            String groupId = extractValue(data,"groupId");
+                            String topic = extractValue(data, "topic");
+                            int offset = Integer.parseInt(extractValue(data, "offset"));
+                            if(!consumerGroups.containsKey(groupId))
+                            {
+                                consumerGroups.put(
+                                        groupId,
+                                        new ArrayList<>()
+                                );
+                            }
+
+                            ConsumerHandler consumer = new ConsumerHandler(consumerId,groupId,topic,new ArrayList<>(),writer);
+                            consumerGroups.get(groupId).add(consumer);
+                            consumers.add(consumer);
+                            rebalance(groupId);
+
+                            for(int partition : consumer.partitions){
+                                String key =    groupId + ":" + topic + ":" + partition;
+                                int committedOffset = consumerOffsets.getOrDefault(key, -1);
+                                System.out.println("Partition " + partition + "starting from offset " + (committedOffset+1));
+                            }
+
+                            System.out.println("Consumer joined group " + groupId);
                         }
-
-                        ConsumerHandler consumer = new ConsumerHandler(consumerId,groupId,topic,new ArrayList<>(),writer);
-                        consumerGroups.get(groupId).add(consumer);
-                        consumers.add(consumer);
-                        rebalance(groupId);
-
-                        for(int partition : consumer.partitions){
-                            String key =    groupId + ":" + topic + ":" + partition;
-                            int committedOffset = consumerOffsets.getOrDefault(key, -1);
-                            System.out.println("Partition " + partition + "starting from offset " + (committedOffset+1));
-                        }
-
-                        System.out.println("Consumer joined group " + groupId);
 
                     }
                     else if(data.contains("\"type\":\"commit\"")){
@@ -312,39 +331,47 @@ public class Broker{
                         
                         String key = groupId + ":" + topic + ":" + partition;
 
-                        consumerOffsets.put(key,offset);
-                        saveOffsets();
+                        synchronized (WRITE_LOCK) {
+                            consumerOffsets.put(key,offset);
+                            saveOffsets();
+                        }
                         System.out.println("committed " + key + " -> " + offset);
                     }
                     else if(data.contains("\"type\":\"show-lag\"")){
-                        showConsumerlag();
+                        synchronized (WRITE_LOCK) {
+                            showConsumerlag();
+                        }
                     }
                     else if(data.contains("\"type\":\"heartbeat\"")){
                         String consumerId = extractValue(data, "consumerId");
                         String groupId = extractValue(data, "groupId");
 
-                        for(ConsumerHandler consumer : consumers){
-                            if(consumer.consumerId.equals(consumerId) && consumer.groupId.equals(groupId)){
-                                consumer.lastHeartbeat = System.currentTimeMillis();
-                                break;
+                        synchronized (WRITE_LOCK) {
+                            for(ConsumerHandler consumer : consumers){
+                                if(consumer.consumerId.equals(consumerId) && consumer.groupId.equals(groupId)){
+                                    consumer.lastHeartbeat = System.currentTimeMillis();
+                                    break;
+                                }
                             }
                         }
                         System.out.println("Heartbeat received from " + consumerId + " in group " + groupId);
                     }
 
                 }
-                ConsumerHandler disconnectedConsumer = null;
-                for(ConsumerHandler consumer: consumers){
-                    if(consumer.writer==writer){
-                        disconnectedConsumer = consumer;
-                        break;
+                synchronized (WRITE_LOCK) {
+                    ConsumerHandler disconnectedConsumer = null;
+                    for(ConsumerHandler consumer: consumers){
+                        if(consumer.writer==writer){
+                            disconnectedConsumer = consumer;
+                            break;
+                        }
                     }
-                }
-                if(disconnectedConsumer!=null){
-                    consumers.remove(disconnectedConsumer);
-                    consumerGroups.get(disconnectedConsumer.groupId).remove(disconnectedConsumer);
-                    System.out.println(disconnectedConsumer.consumerId + "disconnected");
-                    rebalance(disconnectedConsumer.groupId);
+                    if(disconnectedConsumer!=null){
+                        consumers.remove(disconnectedConsumer);
+                        consumerGroups.get(disconnectedConsumer.groupId).remove(disconnectedConsumer);
+                        System.out.println(disconnectedConsumer.consumerId + "disconnected");
+                        rebalance(disconnectedConsumer.groupId);
+                    }
                 }
                 System.out.println("Client disconnected");
 
@@ -398,25 +425,27 @@ public class Broker{
     }
 
     public static void checkConsumerLiveness(){
-        long now = System.currentTimeMillis();
-        ArrayList<ConsumerHandler> expired = new ArrayList<>();
+        synchronized (WRITE_LOCK) {
+            long now = System.currentTimeMillis();
+            ArrayList<ConsumerHandler> expired = new ArrayList<>();
 
-        for(ConsumerHandler consumer : consumers){
-            if(now - consumer.lastHeartbeat > SESSION_TIMEOUT_MS){
-                expired.add(consumer);
+            for(ConsumerHandler consumer : consumers){
+                if(now - consumer.lastHeartbeat > SESSION_TIMEOUT_MS){
+                    expired.add(consumer);
+                }
             }
-        }
 
-        for(ConsumerHandler consumer : expired){
-            System.out.println(consumer.consumerId + " timed out (no heartbeat for "
-                + (now - consumer.lastHeartbeat) + "ms) - removing from group " + consumer.groupId);
+            for(ConsumerHandler consumer : expired){
+                System.out.println(consumer.consumerId + " timed out (no heartbeat for "
+                    + (now - consumer.lastHeartbeat) + "ms) - removing from group " + consumer.groupId);
 
-            consumers.remove(consumer);
-            ArrayList<ConsumerHandler> groupMembers = consumerGroups.get(consumer.groupId);
-            if(groupMembers != null){
-                groupMembers.remove(consumer);
+                consumers.remove(consumer);
+                ArrayList<ConsumerHandler> groupMembers = consumerGroups.get(consumer.groupId);
+                if(groupMembers != null){
+                    groupMembers.remove(consumer);
+                }
+                rebalance(consumer.groupId);
             }
-            rebalance(consumer.groupId);
         }
     }
 
